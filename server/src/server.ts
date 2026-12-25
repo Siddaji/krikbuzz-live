@@ -14,13 +14,18 @@ setEngagementWebSocket(liveWebSocket);
 
 server.listen(env.PORT, () => console.log(`KRiKBUZZ LIVE API listening on port ${env.PORT}`));
 
+let simulatorRunning = false;
 async function runSimulator() {
+  if (simulatorRunning) return;
+  simulatorRunning = true;
   try {
     await ensureDemoMatch();
     const ball = await simulateDelivery("demo");
     liveWebSocket.broadcast("demo", ball.seq, ball);
   } catch (error) {
     console.error("Simulator delivery failed", error);
+  } finally {
+    simulatorRunning = false;
   }
 }
 

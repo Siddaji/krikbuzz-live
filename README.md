@@ -46,7 +46,7 @@ Set `DATABASE_URL` to a reachable PostgreSQL/Neon database before starting migra
 - `POST /api/matches/:id/ask`
 - `POST /api/matches/:id/simulate`
 
-WebSocket: `/ws?matchId=<id>&since=<seq>`. Ball deliveries use `{ "type": "ball", "seq": <integer>, "ball": ... }`.
+WebSocket: `/ws?matchId=<id>&since=<seq>`. Ball deliveries use `{ "type": "ball", "seq": <integer>, "sentAt": <unix-ms>, "ball": ... }`. `sentAt` is the server send timestamp used for load-test latency measurements.
 
 ## Testing
 

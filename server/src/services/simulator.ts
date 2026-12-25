@@ -38,6 +38,31 @@ export async function ensureDemoMatch() {
   });
 }
 
+export async function scoreOverPredictions(
+  tx: Prisma.TransactionClient,
+  matchId: string,
+  cycleNumber: number,
+  innings: number,
+  overNumber: number,
+  totalRuns: number,
+) {
+  const bucket = totalRuns <= 5 ? "ZERO_TO_FIVE" : totalRuns <= 10 ? "SIX_TO_TEN" : "ELEVEN_PLUS";
+  await tx.overResult.create({
+    data: { matchId, cycleNumber, innings, overNumber, totalRuns, bucket },
+  });
+  const predictions = await tx.prediction.findMany({
+    where: { matchId, cycleNumber, innings, overNumber, status: "PENDING" },
+  });
+  const bucketRank: Record<string, number> = { ZERO_TO_FIVE: 0, SIX_TO_TEN: 1, ELEVEN_PLUS: 2 };
+  for (const prediction of predictions) {
+    const distance = Math.abs((bucketRank[prediction.bucket] ?? 1) - (bucketRank[bucket] ?? 1));
+    await tx.prediction.update({
+      where: { id: prediction.id },
+      data: { status: "SCORED", points: distance === 0 ? 10 : distance === 1 ? 3 : 0 },
+    });
+  }
+}
+
 export async function simulateDelivery(matchId: string): Promise<BallEvent> {
   const { ball, match } = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE`;
@@ -104,21 +129,7 @@ export async function simulateDelivery(matchId: string): Promise<BallEvent> {
         where: { matchId, cycleNumber: match.cycleNumber, innings: match.currentInnings, overNumber },
       });
       const overRuns = completedOver.reduce((sum, item) => sum + item.totalRuns, 0);
-      const bucket = overRuns <= 5 ? "ZERO_TO_FIVE" : overRuns <= 10 ? "SIX_TO_TEN" : "ELEVEN_PLUS";
-      await tx.overResult.create({
-        data: { matchId, cycleNumber: match.cycleNumber, innings: match.currentInnings, overNumber, totalRuns: overRuns, bucket },
-      });
-      const predictions = await tx.prediction.findMany({
-        where: { matchId, cycleNumber: match.cycleNumber, innings: match.currentInnings, overNumber, status: "PENDING" },
-      });
-      const bucketRank: Record<string, number> = { ZERO_TO_FIVE: 0, SIX_TO_TEN: 1, ELEVEN_PLUS: 2 };
-      for (const prediction of predictions) {
-        const distance = Math.abs((bucketRank[prediction.bucket] ?? 1) - (bucketRank[bucket] ?? 1));
-        await tx.prediction.update({
-          where: { id: prediction.id },
-          data: { status: "SCORED", points: distance === 0 ? 10 : distance === 1 ? 3 : 0 },
-        });
-      }
+      await scoreOverPredictions(tx, matchId, match.cycleNumber, match.currentInnings, overNumber, overRuns);
     }
 
     return { ball: ball as BallEvent, match };

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { prisma } from "../config/prisma.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireRole } from "../middleware/auth.js";
 import { HttpError } from "../middleware/errors.js";
 import { ensureDemoMatch, simulateDelivery } from "../services/simulator.js";
 
@@ -31,7 +31,7 @@ matchesRouter.get("/:id/balls", async (req, res, next) => {
 });
 
 const predictionSchema = z.object({
-  bucket: z.enum(["0-5", "6-10", "11+", "ZERO_TO_FIVE", "SIX_TO_TEN", "ELEVEN_PLUS"]),
+  bucket: z.enum(["0-5", "6-10", "11+"]),
   overNumber: z.coerce.number().int().positive().optional(),
 });
 
@@ -39,35 +39,38 @@ matchesRouter.post("/:id/predictions", requireAuth, async (req, res, next) => {
   try {
     const matchId = typeof req.params.id === "string" ? req.params.id : "";
     const body = predictionSchema.parse(req.body);
-    const bucket = body.bucket === "0-5" || body.bucket === "ZERO_TO_FIVE" ? "ZERO_TO_FIVE"
-      : body.bucket === "6-10" || body.bucket === "SIX_TO_TEN" ? "SIX_TO_TEN" : "ELEVEN_PLUS";
+    const bucket = body.bucket === "0-5" ? "ZERO_TO_FIVE"
+      : body.bucket === "6-10" ? "SIX_TO_TEN" : "ELEVEN_PLUS";
     const prediction = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE`;
       const match = await tx.match.findUniqueOrThrow({ where: { id: matchId } });
-      const currentOver = Math.floor(match.legalBalls / 6) + 1;
-      const overNumber = body.overNumber ?? currentOver;
-      if (overNumber <= match.legalBalls / 6) throw new HttpError(409, "Prediction window is locked");
-      if (overNumber > currentOver + 1) throw new HttpError(400, "Prediction must be for the current or upcoming over");
-      return tx.prediction.upsert({
+      const activeOver = Math.floor(match.legalBalls / 6) + 1;
+      const firstDelivery = await tx.ball.findFirst({
         where: {
-          userId_matchId_cycleNumber_innings_overNumber: {
-            userId: req.auth!.id,
-            matchId: match.id,
-            cycleNumber: match.cycleNumber,
-            innings: match.currentInnings,
-            overNumber,
-          },
-        },
-        update: {},
-        create: {
-          userId: req.auth!.id,
           matchId: match.id,
           cycleNumber: match.cycleNumber,
           innings: match.currentInnings,
-          overNumber,
-          bucket,
+          overNumber: activeOver,
         },
+        select: { id: true },
       });
+      const nextUnlockedOver = activeOver + (firstDelivery ? 1 : 0);
+      const overNumber = body.overNumber ?? nextUnlockedOver;
+      if (overNumber < nextUnlockedOver) throw new HttpError(409, "Prediction window is locked");
+      if (overNumber !== nextUnlockedOver) throw new HttpError(400, "Prediction must be for the next unlocked over");
+
+      const key = {
+        userId: req.auth!.id,
+        matchId: match.id,
+        cycleNumber: match.cycleNumber,
+        innings: match.currentInnings,
+        overNumber,
+      };
+      const existing = await tx.prediction.findUnique({
+        where: { userId_matchId_cycleNumber_innings_overNumber: key },
+      });
+      if (existing) throw new HttpError(409, "Prediction already submitted for this over");
+      return tx.prediction.create({ data: { ...key, bucket } });
     });
     res.status(201).json(prediction);
   } catch (error) { next(error); }
@@ -91,10 +94,11 @@ matchesRouter.get("/:id/leaderboard", async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-matchesRouter.post("/:id/simulate", async (req, res, next) => {
+matchesRouter.post("/:id/simulate", requireAuth, requireRole("ADMIN"), async (req, res, next) => {
   try {
+    const matchId = typeof req.params.id === "string" ? req.params.id : "";
     await ensureDemoMatch();
-    const ball = await simulateDelivery(req.params.id);
+    const ball = await simulateDelivery(matchId);
     liveWebSocket?.broadcast(ball.matchId, ball.seq, ball);
     res.status(201).json(ball);
   } catch (error) { next(error); }
