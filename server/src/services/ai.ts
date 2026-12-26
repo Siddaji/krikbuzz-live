@@ -3,40 +3,106 @@ import { env } from "../config/env.js";
 async function gemini(prompt: string): Promise<string | null> {
   if (!env.GEMINI_API_KEY) return null;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL}:generateContent?key=${env.GEMINI_API_KEY}`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.3, maxOutputTokens: 180 },
-    }),
-  });
-  if (!response.ok) return null;
-  const data = await response.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-  return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 180 },
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        if ((response.status === 429 || response.status === 503) && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
+          continue;
+        }
+        console.warn(`[Gemini] request returned HTTP ${response.status}`, { model: env.GEMINI_MODEL });
+        return null;
+      }
+      const data = await response.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!text) console.warn("[Gemini] response contained no text candidate", { model: env.GEMINI_MODEL });
+      return text ?? null;
+    } catch (error) {
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 750 * (attempt + 1)));
+        continue;
+      }
+      console.warn("[Gemini] transport failure", {
+        model: env.GEMINI_MODEL,
+        error: error instanceof Error ? error.name : "Unknown",
+      });
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return null;
 }
 
 export async function generateCommentary(delivery: Record<string, unknown>, match: Record<string, unknown>) {
   const prompt = `Write one energetic cricket commentary line using ONLY this delivery and match data. Max 25 words. Delivery: ${JSON.stringify(delivery)} Match: ${JSON.stringify(match)} Do not invent facts.`;
-  return await gemini(prompt) ?? fallbackCommentary(delivery);
+  const generated = await gemini(prompt);
+  return generated
+    ? { text: generated, source: "GEMINI" as const }
+    : { text: fallbackCommentary(delivery), source: "FALLBACK" as const };
 }
 
 export async function moderateChat(text: string) {
-  if (!env.GEMINI_API_KEY) return { allowed: !/(hate|abuse|idiot|stupid|kill)/i.test(text), reason: "local moderation" };
+  const locallyAbusive = /(hate|abuse|idiot|stupid|kill|rape|terrorist)/i.test(text);
+  if (!env.GEMINI_API_KEY) return {
+    allowed: !locallyAbusive,
+    reason: locallyAbusive ? "Abusive content" : "local moderation",
+    source: "FALLBACK" as const,
+  };
   const prompt = `Moderate this fan chat message. Return only JSON {"allowed":true|false,"reason":"short reason"}. Block harassment, threats, sexual content, hate and spam. Message: ${JSON.stringify(text)}`;
   const raw = await gemini(prompt);
-  if (!raw) return { allowed: true, reason: "moderator unavailable" };
+  if (locallyAbusive) return {
+    allowed: false,
+    reason: "Abusive content",
+    source: raw ? "GEMINI" as const : "FALLBACK" as const,
+  };
+  if (!raw) return {
+    allowed: !locallyAbusive,
+    reason: locallyAbusive ? "Abusive content" : "moderator unavailable",
+    source: "FALLBACK" as const,
+  };
   try {
     const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim()) as { allowed?: boolean; reason?: string };
-    return { allowed: parsed.allowed !== false, reason: parsed.reason ?? "moderation decision" };
+    return { allowed: parsed.allowed !== false, reason: parsed.reason ?? "moderation decision", source: "GEMINI" as const };
   } catch {
-    return { allowed: true, reason: "moderation parse fallback" };
+    return { allowed: true, reason: "moderation parse fallback", source: "FALLBACK" as const };
   }
 }
 
 export async function answerMatchQuestion(question: string, facts: Record<string, unknown>) {
-  const prompt = `Answer the user's cricket question using ONLY these PostgreSQL facts. If the facts do not support an answer, say exactly: "I cannot answer that from the available match data." Facts: ${JSON.stringify(facts)} Question: ${JSON.stringify(question)}`;
-  return await gemini(prompt) ?? `I cannot answer that from the available match data.`;
+  const deterministicAnswer = typeof facts.deterministicAnswer === "string" ? facts.deterministicAnswer : null;
+  if (!deterministicAnswer) return "I cannot answer that from the available match data.";
+  const prompt = `Rewrite the following PostgreSQL-derived answer naturally for the question. Do not add, remove or change any statistic. Answer: ${JSON.stringify(deterministicAnswer)} Facts: ${JSON.stringify(facts)} Question: ${JSON.stringify(question)} Return only the natural-language answer.`;
+  return await gemini(prompt) ?? deterministicAnswer;
+}
+
+export async function answerMatchQuestionWithSource(question: string, facts: Record<string, unknown>) {
+  const deterministicAnswer = typeof facts.deterministicAnswer === "string" ? facts.deterministicAnswer : null;
+  if (!deterministicAnswer) {
+    return {
+      answer: "I cannot answer that from the available match data.",
+      source: "DATABASE_REFUSAL" as const,
+    };
+  }
+  const prompt = `Rewrite the following PostgreSQL-derived answer naturally for the question. Do not add, remove or change any statistic. Answer: ${JSON.stringify(deterministicAnswer)} Facts: ${JSON.stringify(facts)} Question: ${JSON.stringify(question)} Return only the natural-language answer.`;
+  const generated = await gemini(prompt);
+  if (!generated) return { answer: deterministicAnswer, source: "FALLBACK" as const };
+  const factNumbers = deterministicAnswer.match(/\d+(?:\.\d+)?/g) ?? [];
+  const preservesFacts = factNumbers.every((number) => generated.includes(number));
+  return preservesFacts
+    ? { answer: generated, source: "GEMINI" as const }
+    : { answer: deterministicAnswer, source: "FALLBACK" as const };
 }
 
 function fallbackCommentary(delivery: Record<string, unknown>) {

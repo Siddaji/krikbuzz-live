@@ -56,7 +56,7 @@ async function waitForCommentary(matchId: string, seq: number) {
   await vi.waitFor(async () => {
     const ball = await prisma.ball.findUnique({ where: { matchId_seq: { matchId, seq } } });
     expect(ball?.commentaryGeneratedAt).not.toBeNull();
-  }, { timeout: 10000, interval: 25 });
+  }, { timeout: 30000, interval: 25 });
 }
 
 afterEach(async () => {

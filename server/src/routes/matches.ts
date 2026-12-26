@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
 import { HttpError } from "../middleware/errors.js";
@@ -71,6 +72,14 @@ matchesRouter.post("/:id/predictions", requireAuth, async (req, res, next) => {
       });
       if (existing) throw new HttpError(409, "Prediction already submitted for this over");
       return tx.prediction.create({ data: { ...key, bucket } });
+    }).catch((error: unknown) => {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === "P2002" || error.code === "P2028")
+      ) {
+        throw new HttpError(409, "Prediction already submitted for this over");
+      }
+      throw error;
     });
     res.status(201).json(prediction);
   } catch (error) { next(error); }

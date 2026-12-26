@@ -36,6 +36,11 @@ enum ExtraType {
   LEG_BYE
 }
 
+enum CommentarySource {
+  GEMINI
+  FALLBACK
+}
+
 model User {
   id           String   @id @default(cuid())
   name         String
@@ -101,6 +106,7 @@ model Ball {
 
   commentary          String?
   commentaryGeneratedAt DateTime?
+  commentarySource      CommentarySource?
 
   createdAt DateTime @default(now())
 

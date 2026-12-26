@@ -141,13 +141,17 @@ export async function simulateDelivery(matchId: string): Promise<BallEvent> {
 
 async function persistBallCommentary(ball: BallEvent, match: Record<string, unknown>) {
   try {
-    const commentary = await generateCommentary(
+    const commentaryResult = await generateCommentary(
       ball as unknown as Record<string, unknown>,
       match,
     );
     await prisma.ball.update({
       where: { id: ball.id },
-      data: { commentary, commentaryGeneratedAt: new Date() },
+      data: {
+        commentary: commentaryResult.text,
+        commentarySource: commentaryResult.source,
+        commentaryGeneratedAt: new Date(),
+      },
     });
   } catch (error) {
     console.error(`Could not generate or save commentary for ball ${ball.id}`, error);

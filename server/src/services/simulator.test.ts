@@ -74,7 +74,7 @@ describe("simulateDelivery commentary persistence", () => {
       committed = true;
       return result;
     });
-    mocks.generateCommentary.mockReturnValue(commentary);
+    mocks.generateCommentary.mockReturnValue(commentary.then((text) => ({ text, source: "GEMINI" })));
     mocks.updateBall.mockImplementation(async (args: { where: { id: string }; data: { commentary: string } }) => {
       expect(committed).toBe(true);
       expect(args.where.id).toBe(savedBall.id);
