@@ -20,6 +20,7 @@ app.get("/api/health", (_req, res) => res.json({ status: "ok", timestamp: new Da
 app.use("/api/auth", authRouter);
 app.use("/api/matches", matchesRouter);
 app.use("/api/matches", engagementRouter);
+app.use("/api", (_req, res) => res.status(404).json({ error: "Route not found" }));
 
 app.use(errorHandler);
 

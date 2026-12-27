@@ -60,12 +60,12 @@ describe("simulateDelivery commentary persistence", () => {
     const tx = {
       $executeRaw: vi.fn(),
       match: {
-        findUniqueOrThrow: vi.fn().mockResolvedValue(match),
+        findUnique: vi.fn().mockResolvedValue(match),
         update: vi.fn(),
       },
       ball: {
         create: vi.fn().mockResolvedValue(savedBall),
-        findMany: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
       },
     };
 
@@ -119,13 +119,13 @@ describe("simulateDelivery commentary persistence", () => {
     const tx = {
       $executeRaw: vi.fn(),
       match: {
-        findUniqueOrThrow: vi.fn().mockResolvedValue({
+        findUnique: vi.fn().mockResolvedValue({
           id: "demo", cycleNumber: 1, currentInnings: 1, legalBalls: 0,
           lastSeq: 0, totalRuns: 0, wickets: 0,
         }),
         update: vi.fn(),
       },
-      ball: { create: vi.fn().mockResolvedValue(savedBall), findMany: vi.fn() },
+      ball: { create: vi.fn().mockResolvedValue(savedBall), findMany: vi.fn().mockResolvedValue([]) },
     };
     mocks.transaction.mockImplementation(async (work: (client: typeof tx) => Promise<unknown>) => work(tx));
     mocks.generateCommentary.mockRejectedValue(new Error("Gemini unavailable"));

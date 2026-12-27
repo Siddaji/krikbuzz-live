@@ -1,5 +1,7 @@
-import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
-import { useNotifications } from './components/ToastProvider'
+import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNotifications } from './components/toastContext'
+import { Scorecard } from './components/Scorecard'
+import { applyBallToScorecard, type ScorecardResponse } from './components/scorecardTypes'
 
 type Ball = {
   seq: number
@@ -14,6 +16,7 @@ type Ball = {
   isLegal: boolean
   isWicket: boolean
   extraType: string
+  dismissalType?: string | null
   commentary: string | null
   createdAt: string
 }
@@ -25,11 +28,35 @@ type Match = {
   teamB: string
   battingTeam: string
   bowlingTeam: string
+  cycleNumber?: number
+  currentInnings?: number
   totalRuns: number
   wickets: number
   legalBalls: number
   lastSeq: number
   status: string
+}
+
+type PredictionRecord = {
+  id: string
+  overNumber: number
+  bucket: 'ZERO_TO_FIVE' | 'SIX_TO_TEN' | 'ELEVEN_PLUS'
+  status: 'PENDING' | 'SCORED'
+  points: number
+}
+
+function formatBucket(bucket: PredictionRecord['bucket']) {
+  if (bucket === 'ZERO_TO_FIVE') return '0-5'
+  if (bucket === 'SIX_TO_TEN') return '6-10'
+  return '11+'
+}
+
+function formatInnings(innings?: number) {
+  const value = innings && innings > 0 ? innings : 1
+  if (value === 1) return '1st innings'
+  if (value === 2) return '2nd innings'
+  if (value === 3) return '3rd innings'
+  return `${value}th innings`
 }
 
 type LeaderboardRow = {
@@ -74,14 +101,15 @@ class ApiRequestError extends Error {
 }
 
 function userMessageForStatus(status: number, backendMessage?: string) {
-  if (status === 400) return backendMessage || 'Invalid request.'
-  if (status === 401) return 'Authentication required or your session has expired.'
+  if (status === 400) return backendMessage || 'Invalid request. Please check your input.'
+  if (status === 401) return backendMessage || 'Session expired. Please sign in again.'
   if (status === 403) return 'You do not have permission to perform this action.'
   if (status === 404) return 'The requested match or resource was not found.'
-  if (status === 409) return backendMessage || 'This submission conflicts with an existing record.'
-  if (status === 422) return backendMessage || 'The request or message was rejected.'
+  if (status === 409) return backendMessage || 'This action conflicts with an existing record.'
+  if (status === 422) return backendMessage || 'Your request was rejected by validation or moderation.'
   if (status === 429) return 'You are sending requests too quickly. Please wait and try again.'
-  if (status >= 500) return 'The service is temporarily unavailable.'
+  if (status === 502 || status === 503) return 'The service is temporarily unavailable. Please try again shortly.'
+  if (status >= 500) return 'Something went wrong on our side. Please try again.'
   return backendMessage || 'Unable to complete the request.'
 }
 
@@ -156,41 +184,57 @@ export default function App() {
   const [predictionSubmitted, setPredictionSubmitted] = useState(false)
   const [predictionLoading, setPredictionLoading] = useState(false)
   const [predictionMessage, setPredictionMessage] = useState('')
+  const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([])
+  const [nextUnlockedOver, setNextUnlockedOver] = useState<number | null>(null)
   const [activeNav, setActiveNav] = useState('Overview')
   const [searchQuery, setSearchQuery] = useState('')
+  const [scorecard, setScorecard] = useState<ScorecardResponse | null>(null)
+  const [scorecardLoading, setScorecardLoading] = useState(true)
+  const [scorecardError, setScorecardError] = useState('')
 
   const socketRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<number | null>(null)
   const lastSeqRef = useRef(0)
   const connectionWasLiveRef = useRef(false)
   const refreshErrorRef = useRef('')
+  const tokenRef = useRef(token)
+  useEffect(() => { tokenRef.current = token }, [token])
 
-  async function api(path: string, options: RequestInit = {}) {
+  const clearSession = useCallback(() => {
+    setToken('')
+    setUserName('')
+    setMyPredictions([])
+    setSelectedPrediction(null)
+    setPredictionSubmitted(false)
+    setPredictionMessage('')
+    localStorage.removeItem('krikbuzz_token')
+    localStorage.removeItem('krikbuzz_name')
+  }, [])
+
+  const api = useCallback(async (path: string, options: RequestInit = {}) => {
+    const activeToken = tokenRef.current
     try {
-      if (token && isJwtExpired(token) && !path.startsWith('/api/auth/')) {
-        setToken('')
-        setUserName('')
-        localStorage.removeItem('krikbuzz_token')
-        localStorage.removeItem('krikbuzz_name')
-        notify('warning', 'Session expired', 'Please sign in again to continue.')
-        throw new ApiRequestError(401, 'Authentication required or your session has expired.')
+      if (activeToken && isJwtExpired(activeToken) && !path.startsWith('/api/auth/')) {
+        clearSession()
+        notify('warning', 'Session expired', 'Session expired. Please sign in again.')
+        throw new ApiRequestError(401, 'Session expired. Please sign in again.')
       }
       const response = await fetch(`${API}${path}`, {
         ...options,
         headers: {
           'content-type': 'application/json',
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(activeToken ? { authorization: `Bearer ${activeToken}` } : {}),
           ...options.headers,
         },
       })
       const body = await response.json().catch(() => ({}))
       if (!response.ok) {
         if (response.status === 401 && !path.startsWith('/api/auth/')) {
-          setToken('')
-          setUserName('')
-          localStorage.removeItem('krikbuzz_token')
-          localStorage.removeItem('krikbuzz_name')
-          notify('warning', 'Session expired', 'Please sign in again to continue.')
+          if (activeToken) {
+            clearSession()
+            notify('warning', 'Session expired', 'Session expired. Please sign in again.')
+          }
+          throw new ApiRequestError(401, 'Session expired. Please sign in again.')
         }
         throw new ApiRequestError(response.status, userMessageForStatus(response.status, body.error))
       }
@@ -199,43 +243,110 @@ export default function App() {
       if (caught instanceof ApiRequestError) throw caught
       throw new ApiRequestError(0, 'Unable to connect to the server. Check your network connection.')
     }
-  }
+  }, [clearSession, notify])
 
-  async function refresh(matchId = 'demo') {
+  const fetchMyPredictions = useCallback(async (matchId: string) => {
+    if (!tokenRef.current) {
+      setMyPredictions([])
+      return
+    }
+    try {
+      const data = await api(`/api/matches/${matchId}/predictions/me`) as {
+        nextUnlockedOver?: number
+        predictions?: PredictionRecord[]
+      }
+      if (typeof data.nextUnlockedOver === 'number') setNextUnlockedOver(data.nextUnlockedOver)
+      if (Array.isArray(data.predictions)) setMyPredictions(data.predictions)
+    } catch {
+      // Non-fatal: predictions panel will still handle submission errors directly.
+    }
+  }, [api])
+
+  const fetchLeaderboard = useCallback(async (matchId: string) => {
+    try {
+      const rows = await api(`/api/matches/${matchId}/leaderboard`)
+      setLeaderboard(rows)
+    } catch {
+      // Keep existing leaderboard on transient background errors.
+    }
+  }, [api])
+
+  const fetchScorecard = useCallback(async (matchId: string, showLoading = false) => {
+    if (showLoading) setScorecardLoading(true)
+    try {
+      const data = await api(`/api/matches/${matchId}/scorecard`) as ScorecardResponse
+      setScorecard(data)
+      setScorecardError('')
+    } catch (caught) {
+      const message = caught instanceof Error && caught.message
+        ? caught.message
+        : 'Could not load scorecard.'
+      setScorecardError(message)
+    } finally {
+      setScorecardLoading(false)
+    }
+  }, [api])
+
+  const refresh = useCallback(async (matchId = 'demo') => {
     try {
       const matches = await api('/api/matches')
       const selected = matches.find((item: Match) => item.id === matchId) as Match | undefined
-      if (!selected) throw new Error('Demo match unavailable')
+      if (!selected) throw new ApiRequestError(404, 'Could not load match data. Please try again.')
       setMatch(selected)
-      const latestBalls = await api(`/api/matches/${matchId}/balls?since=0`)
+      const [latestBalls, history, board] = await Promise.all([
+        api(`/api/matches/${matchId}/balls?since=0`) as Promise<Ball[]>,
+        api(`/api/matches/${matchId}/chat`) as Promise<ChatMessage[]>,
+        api(`/api/matches/${matchId}/leaderboard`) as Promise<LeaderboardRow[]>,
+      ])
+      if (latestBalls.length > 0) {
+        const maxSeq = latestBalls.reduce((max, item) => Math.max(max, item.seq), 0)
+        lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq)
+      }
       setBalls(latestBalls.slice(-24).reverse())
-      const history = await api(`/api/matches/${matchId}/chat`)
       setChat(history.slice(-80))
-      setLeaderboard(await api(`/api/matches/${matchId}/leaderboard`))
+      setLeaderboard(board)
+      void fetchScorecard(matchId)
+      if (tokenRef.current) await fetchMyPredictions(matchId)
       setError('')
       refreshErrorRef.current = ''
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : 'Unable to load match'
+      const message = caught instanceof Error && caught.message
+        ? caught.message
+        : 'Could not load match data. Please try again.'
       setError(message)
       if (refreshErrorRef.current !== message) {
         refreshErrorRef.current = message
-        notify('error', 'Match updates unavailable', message)
+        notify('error', 'Could not load match data', message)
       }
     } finally {
       setLoading(false)
     }
-  }
+  }, [api, fetchMyPredictions, fetchScorecard, notify])
 
-  useEffect(() => { void refresh() }, [])
+  const matchId = match?.id
 
   useEffect(() => {
-    if (!match) return
-    const interval = window.setInterval(() => void refresh(match.id), 10000)
+    const timer = window.setTimeout(() => { void refresh() }, 0)
+    return () => window.clearTimeout(timer)
+  }, [refresh])
+
+  useEffect(() => {
+    if (!matchId) return
+    const interval = window.setInterval(() => {
+      void fetchLeaderboard(matchId)
+      if (tokenRef.current) void fetchMyPredictions(matchId)
+    }, 15000)
     return () => window.clearInterval(interval)
-  }, [match?.id, token])
+  }, [matchId, fetchLeaderboard, fetchMyPredictions])
 
   useEffect(() => {
-    if (!match) return
+    if (!matchId || !token) return
+    const timer = window.setTimeout(() => { void fetchMyPredictions(matchId) }, 0)
+    return () => window.clearTimeout(timer)
+  }, [matchId, token, fetchMyPredictions])
+
+  useEffect(() => {
+    if (!matchId) return
     let stopped = false
 
     const connect = () => {
@@ -243,46 +354,77 @@ export default function App() {
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
       const configured = import.meta.env.VITE_WS_URL
       const socketUrl = configured
-        ? `${configured}/ws?matchId=${match.id}&since=${lastSeqRef.current}`
-        : `${protocol}//${location.host}/ws?matchId=${match.id}&since=${lastSeqRef.current}`
+        ? `${configured}/ws?matchId=${matchId}&since=${lastSeqRef.current}`
+        : `${protocol}//${location.host}/ws?matchId=${matchId}&since=${lastSeqRef.current}`
       setConnection('connecting')
       const socket = new WebSocket(socketUrl)
       socketRef.current = socket
       socket.onopen = () => {
+        if (stopped) return
         setConnection('live')
         if (connectionWasLiveRef.current) {
           notify('success', 'Live connection restored', 'Missed match updates are replaying automatically.')
+          void fetchScorecard(matchId)
         }
         connectionWasLiveRef.current = true
       }
       socket.onclose = () => {
         if (stopped) return
         setConnection('offline')
-        notify('warning', 'Live connection lost', 'Reconnecting and replaying missed updates...')
+        if (connectionWasLiveRef.current) {
+          notify('warning', 'Live connection lost', 'Reconnecting and replaying missed updates...')
+        }
         reconnectTimerRef.current = window.setTimeout(connect, 1500)
       }
       socket.onmessage = (event) => {
-        const delivery = JSON.parse(event.data) as {
-          type: string
-          seq: number
-          ball: Ball
+        let delivery: {
+          type?: string
+          seq?: number
+          ball?: Ball
           message?: ChatMessage
         }
-        if (delivery.type === 'ball') {
-          lastSeqRef.current = Math.max(lastSeqRef.current, delivery.seq)
-          if (delivery.ball.isWicket) notify('error', 'Wicket', `${delivery.ball.batterName} is dismissed on ball ${delivery.ball.overNumber}.${delivery.ball.ballNumber}.`, 3500)
-          else if (delivery.ball.batterRuns === 6) notify('success', 'Six!', `${delivery.ball.batterName} hits a six.`, 3500)
-          else if (delivery.ball.batterRuns === 4) notify('info', 'Boundary', `${delivery.ball.batterName} finds the boundary.`, 3500)
+        try {
+          delivery = JSON.parse(event.data)
+        } catch {
+          return
+        }
+        if (delivery.type === 'ball' && delivery.ball && typeof delivery.seq === 'number') {
+          const seq = delivery.seq
+          const ball = delivery.ball
+          if (seq <= lastSeqRef.current) return
+          lastSeqRef.current = seq
+          if (ball.isWicket) notify('error', 'Wicket!', `${ball.batterName} is dismissed on ball ${ball.overNumber}.${ball.ballNumber}.`, 3500)
+          else if (ball.batterRuns === 6) notify('success', 'Six!', `${ball.batterName} hits a six.`, 3500)
+          else if (ball.batterRuns === 4) notify('info', 'Boundary!', `${ball.batterName} finds the boundary.`, 3500)
           setBalls((current) => {
-            if (current.some((item) => item.seq === delivery.seq)) return current
-            return [delivery.ball, ...current].slice(0, 24)
+            if (current.some((item) => item.seq === seq)) return current
+            return [ball, ...current].slice(0, 24)
           })
-          void refresh(match.id)
+          setMatch((current) => {
+            if (!current || seq <= current.lastSeq) return current
+            return {
+              ...current,
+              totalRuns: current.totalRuns + ball.totalRuns,
+              wickets: current.wickets + (ball.isWicket ? 1 : 0),
+              legalBalls: current.legalBalls + (ball.isLegal ? 1 : 0),
+              lastSeq: seq,
+            }
+          })
+          setScorecard((current) => (current ? applyBallToScorecard(current, ball) : current))
+          setNextUnlockedOver((current) => {
+            const unlocked = ball.overNumber + 1
+            return current === null ? unlocked : Math.max(current, unlocked)
+          })
+          if (ball.isLegal && ball.ballNumber === 6) {
+            void fetchLeaderboard(matchId)
+            if (tokenRef.current) void fetchMyPredictions(matchId)
+          }
         } else if (delivery.type === 'chat' && delivery.message) {
+          const incoming = delivery.message
           setChat((current) =>
-            current.some((item) => item.id === delivery.message?.id)
+            current.some((item) => item.id === incoming.id)
               ? current
-              : [...current, delivery.message!].slice(-80),
+              : [...current, incoming].slice(-80),
           )
         }
       }
@@ -294,7 +436,16 @@ export default function App() {
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current)
       socketRef.current?.close()
     }
-  }, [match?.id])
+  }, [matchId, fetchLeaderboard, fetchMyPredictions, fetchScorecard, notify])
+
+  useEffect(() => {
+    if (!authOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAuthOpen(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [authOpen])
 
   const overs = useMemo(
     () => `${Math.floor((match?.legalBalls || 0) / 6)}.${(match?.legalBalls || 0) % 6}`,
@@ -306,10 +457,38 @@ export default function App() {
       : '0.00',
     [match],
   )
-  const nextOver = useMemo(
+  const activeOver = useMemo(
     () => Math.floor((match?.legalBalls || 0) / 6) + 1,
     [match?.legalBalls],
   )
+  const nextOver = useMemo(() => {
+    if (nextUnlockedOver !== null) return Math.max(activeOver, nextUnlockedOver)
+    const activeOverStarted = balls.some((ball) => ball.overNumber === activeOver)
+    return activeOver + (activeOverStarted ? 1 : 0)
+  }, [activeOver, balls, nextUnlockedOver])
+
+  const currentOverPrediction = useMemo(
+    () => myPredictions.find((item) => item.overNumber === nextOver) ?? null,
+    [myPredictions, nextOver],
+  )
+  const latestScoredPrediction = useMemo(
+    () => myPredictions.find((item) => item.status === 'SCORED') ?? null,
+    [myPredictions],
+  )
+  const effectiveSelectedPrediction = currentOverPrediction
+    ? formatBucket(currentOverPrediction.bucket)
+    : selectedPrediction
+  const isPredictionLocked = Boolean(currentOverPrediction) || predictionSubmitted
+
+  const prevNextOverRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (prevNextOverRef.current !== null && prevNextOverRef.current !== nextOver) {
+      setSelectedPrediction(null)
+      setPredictionSubmitted(false)
+      setPredictionMessage('')
+    }
+    prevNextOverRef.current = nextOver
+  }, [nextOver])
   const topBatters = useMemo(() => {
     const totals = new Map<string, number>()
     balls.forEach((ball) => {
@@ -349,20 +528,25 @@ export default function App() {
       })
       setToken(body.token)
       setUserName(body.user.name)
+      tokenRef.current = body.token
       localStorage.setItem('krikbuzz_token', body.token)
       localStorage.setItem('krikbuzz_name', body.user.name)
       setAuthOpen(false)
       setAuthErrors({})
       setAuthForm({ name: '', email: '', password: '' })
       setError('')
-      notify('success', mode === 'signup' ? 'Account created successfully!' : 'Signed in successfully!', mode === 'signup' ? 'Welcome to Krikbuzz Live.' : 'Welcome back.')
+      notify(
+        'success',
+        mode === 'signup' ? 'Account created successfully.' : "Welcome back! You're signed in.",
+        mode === 'signup' ? 'Welcome to Krikbuzz Live.' : 'You can now submit predictions and join fan chat.',
+      )
+      if (match?.id) void fetchMyPredictions(match.id)
     } catch (caught) {
       const status = caught instanceof ApiRequestError ? caught.status : 0
       const message = caught instanceof Error ? caught.message : 'Authentication failed'
       if (status === 409) setAuthErrors({ email: 'An account with this email already exists.' })
       if (status === 401) setAuthErrors({ email: 'Check your email.', password: 'Incorrect email or password.' })
       if (status === 400) setAuthErrors({ email: 'Invalid email address or credentials.' })
-      setError(message)
       notify(status === 429 ? 'warning' : 'error', mode === 'signup' ? 'Account not created' : 'Sign in failed', message)
     } finally {
       setAuthLoading(false)
@@ -376,23 +560,37 @@ export default function App() {
       notify('warning', 'Sign in required', 'Please sign in to submit a prediction.')
       return
     }
-    if (predictionSubmitted || predictionLoading) return
+    if (isPredictionLocked || predictionLoading || !match) return
     setPredictionLoading(true)
     try {
-      const prediction = await api(`/api/matches/${match?.id}/predictions`, {
+      const prediction = await api(`/api/matches/${match.id}/predictions`, {
         method: 'POST',
         body: JSON.stringify({ bucket }),
-      })
+      }) as PredictionRecord
       setSelectedPrediction(bucket)
       setPredictionSubmitted(true)
-      setPredictionMessage(`Saved for over ${prediction.overNumber}`)
+      setNextUnlockedOver(prediction.overNumber)
+      setMyPredictions((current) => [
+        prediction,
+        ...current.filter((item) => item.overNumber !== prediction.overNumber),
+      ])
+      setPredictionMessage(`Locked for over ${prediction.overNumber}`)
       setError('')
-      notify('success', 'Prediction submitted successfully!', `Your ${bucket} runs prediction is locked for over ${prediction.overNumber}.`)
-      void refresh(match?.id)
+      notify(
+        'success',
+        'Prediction submitted successfully.',
+        `Your prediction has been locked for over ${prediction.overNumber}.`,
+      )
     } catch (caught) {
+      const status = caught instanceof ApiRequestError ? caught.status : 0
       const message = caught instanceof Error ? caught.message : 'Prediction failed'
       setPredictionMessage(message)
-      notify(caught instanceof ApiRequestError && caught.status === 429 ? 'warning' : 'error', 'Unable to submit prediction', message)
+      if (status === 409) {
+        notify('warning', 'Prediction locked', message)
+        void fetchMyPredictions(match.id)
+      } else {
+        notify(status === 429 ? 'warning' : 'error', 'Unable to submit prediction', message)
+      }
     } finally {
       setPredictionLoading(false)
     }
@@ -420,16 +618,19 @@ export default function App() {
       const message = await api(`/api/matches/${match?.id}/chat`, {
         method: 'POST',
         body: JSON.stringify({ text: chatText }),
-      })
-      setChat((current) => [...current, message].slice(-80))
+      }) as ChatMessage
+      setChat((current) =>
+        current.some((item) => item.id === message.id)
+          ? current
+          : [...current, message].slice(-80),
+      )
       setChatText('')
       setError('')
-      notify('success', 'Message sent successfully!', 'Your message is visible in the match room.')
+      notify('success', 'Message sent successfully.', 'Your message is visible in the match room.')
     } catch (caught) {
       const status = caught instanceof ApiRequestError ? caught.status : 0
       const message = caught instanceof Error ? caught.message : 'Chat message failed'
-      setError(message)
-      if (status === 422) notify('error', 'Your message was blocked', 'The moderation system rejected this message.')
+      if (status === 422) notify('error', 'Your message was blocked by moderation.', 'Please keep fan chat respectful and on-topic.')
       else if (status === 429) notify('warning', 'Sending too quickly', 'Wait a few seconds before sending another message.')
       else notify('error', 'Unable to send message', message)
     } finally {
@@ -486,11 +687,9 @@ export default function App() {
   }
 
   function logout() {
-    setToken('')
-    setUserName('')
-    localStorage.removeItem('krikbuzz_token')
-    localStorage.removeItem('krikbuzz_name')
-    notify('info', 'Signed out', 'You can continue viewing the live match.')
+    clearSession()
+    setError('')
+    notify('info', 'Signed out successfully.', 'You can continue viewing the live match.')
   }
 
   if (loading) {
@@ -539,6 +738,7 @@ export default function App() {
           {[
             ['Overview', 'grid', '#overview'],
             ['Live matches', 'live', '#live-match'],
+            ['Scorecard', 'grid', '#scorecard'],
             ['Predictions', 'target', '#predictions'],
             ['Leaderboard', 'trophy', '#leaderboard'],
             ['Match Assistant', 'spark', '#assistant'],
@@ -551,7 +751,7 @@ export default function App() {
             >
               <Icon name={icon as IconName} size={19} />
               <span>{label}</span>
-              {label === 'Live matches' && <i className="nav-live" />}
+              {label === 'Live matches' && match.status === 'LIVE' && <i className="nav-live" />}
             </button>
           ))}
         </nav>
@@ -585,7 +785,7 @@ export default function App() {
             <kbd>⌘ K</kbd>
           </form>
           <div className="topbar-actions">
-            <div className={`connection-pill ${connection}`}><i /> {connection === 'live' ? 'Live' : connection}</div>
+            <div className={`connection-pill ${connection}`}><i /> {connection === 'live' ? 'Live' : connection === 'offline' ? 'Reconnecting' : 'Connecting'}</div>
             <button className="icon-button" type="button" aria-label="Notifications" onClick={() => notify('info', 'No new notifications', 'Match updates will appear here.')}><Icon name="bell" size={19} /><span /></button>
             {token ? (
               <button className="top-avatar" type="button" onClick={logout} title="Sign out">{initials(userName || 'Fan')}</button>
@@ -609,7 +809,7 @@ export default function App() {
               <p className="eyebrow">MATCH CENTRE <span>•</span> TODAY</p>
               <h1>Good evening, {userName ? userName.split(' ')[0] : 'cricket fan'}.</h1>
             </div>
-            <div className="welcome-meta"><span>Match day</span><strong>Live coverage</strong></div>
+            <div className="welcome-meta"><span>Match day</span><strong>{match.status === 'LIVE' ? 'Live coverage' : 'Match centre'}</strong></div>
           </section>
 
           <section id="live-match" className="match-hero">
@@ -618,7 +818,7 @@ export default function App() {
                 {match.status === 'LIVE' ? <span className="live-badge"><i /> LIVE</span> : <span className="live-badge completed"><i /> {match.status}</span>}
                 <p>{match?.title}</p>
               </div>
-              <div className="innings-label">1st innings</div>
+              <div className="innings-label">{formatInnings(match.currentInnings)}</div>
             </div>
 
             <div className="scoreboard">
@@ -649,7 +849,7 @@ export default function App() {
               <div><span>Overs</span><strong>{overs}</strong></div>
               <div><span>Run rate</span><strong>{runRate}</strong></div>
               <div><span>Last ball</span><strong>{balls[0] ? `${balls[0].totalRuns}${balls[0].isWicket ? 'W' : ''}` : '—'}</strong></div>
-              <div><span>Match status</span><strong className="status-green">{match?.status || 'LIVE'}</strong></div>
+              <div><span>Match status</span><strong className={match.status === 'LIVE' ? 'status-green' : ''}>{match.status}</strong></div>
             </div>
           </section>
 
@@ -718,8 +918,8 @@ export default function App() {
               <article id="predictions" className="surface prediction-card-large">
                 <div className="section-head">
                   <div><p className="section-kicker">NEXT OVER</p><h2>Predict runs</h2></div>
-                  <span className={`prediction-status ${predictionSubmitted ? 'submitted' : ''}`}>
-                    {predictionSubmitted ? 'Submitted' : 'Open'}
+                  <span className={`prediction-status ${isPredictionLocked ? 'submitted' : ''}`}>
+                    {isPredictionLocked ? 'Locked' : 'Open'}
                   </span>
                 </div>
                 <div className="prediction-options">
@@ -727,20 +927,30 @@ export default function App() {
                     <button
                       type="button"
                       key={bucket}
-                      className={selectedPrediction === bucket ? 'selected' : ''}
+                      className={effectiveSelectedPrediction === bucket ? 'selected' : ''}
                       onClick={() => void predict(bucket)}
-                      disabled={predictionSubmitted || predictionLoading}
-                      aria-pressed={selectedPrediction === bucket}
+                      disabled={isPredictionLocked || predictionLoading}
+                      aria-pressed={effectiveSelectedPrediction === bucket}
                     >
                       <strong>{bucket}</strong>
                       <span>runs</span>
-                      {selectedPrediction === bucket && <i>Selected</i>}
+                      {effectiveSelectedPrediction === bucket && <i>{currentOverPrediction?.status === 'SCORED' ? `+${currentOverPrediction.points} pts` : 'Selected'}</i>}
                     </button>
                   ))}
                 </div>
                 <div className="prediction-note">
-                  <span>{predictionSubmitted ? 'Prediction saved' : `Over ${nextOver} is open`}</span>
-                  {predictionMessage && <strong>{predictionMessage}</strong>}
+                  <span>
+                    {predictionLoading
+                      ? 'Submitting prediction...'
+                      : isPredictionLocked
+                        ? `Over ${nextOver} locked (${effectiveSelectedPrediction ?? ''})`
+                        : `Over ${nextOver} is open`}
+                  </span>
+                  {latestScoredPrediction ? (
+                    <strong>Over {latestScoredPrediction.overNumber}: {latestScoredPrediction.points} pts</strong>
+                  ) : predictionMessage ? (
+                    <strong>{predictionMessage}</strong>
+                  ) : null}
                 </div>
               </article>
 
@@ -796,6 +1006,13 @@ export default function App() {
               </article>
             </aside>
           </div>
+
+          <Scorecard
+            scorecard={scorecard}
+            loading={scorecardLoading}
+            error={scorecardError}
+            onRetry={() => void fetchScorecard(match.id, true)}
+          />
 
           <article id="chat" className="surface chat-card">
             <div className="section-head">
@@ -856,10 +1073,10 @@ export default function App() {
             <h2 id="auth-title">{authMode === 'signup' ? 'Create your account' : 'Welcome back'}</h2>
             <p>{authMode === 'signup' ? 'Join predictions and live fan chat.' : 'Sign in to continue with the match.'}</p>
             <div className="auth-tabs">
-              <button type="button" className={authMode === 'login' ? 'active' : ''} onClick={() => setAuthMode('login')}>Sign in</button>
-              <button type="button" className={authMode === 'signup' ? 'active' : ''} onClick={() => setAuthMode('signup')}>Create account</button>
+              <button type="button" className={authMode === 'login' ? 'active' : ''} onClick={() => { setAuthMode('login'); setAuthErrors({}) }}>Sign in</button>
+              <button type="button" className={authMode === 'signup' ? 'active' : ''} onClick={() => { setAuthMode('signup'); setAuthErrors({}) }}>Create account</button>
             </div>
-            <form onSubmit={(event) => void authenticate(authMode, event)}>
+            <form noValidate onSubmit={(event) => void authenticate(authMode, event)}>
               {authMode === 'signup' && (
                 <label>Name
                   <input name="name" required minLength={2} autoComplete="name" value={authForm.name} aria-invalid={Boolean(authErrors.name)} onChange={(event) => setAuthForm((current) => ({ ...current, name: event.target.value }))} />
@@ -874,7 +1091,11 @@ export default function App() {
                 <input name="password" type="password" required minLength={8} autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} value={authForm.password} aria-invalid={Boolean(authErrors.password)} onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))} />
                 {authErrors.password && <span className="field-error">{authErrors.password}</span>}
               </label>
-              <button type="submit" disabled={authLoading}>{authLoading ? <><span className="spinner" /> Signing in...</> : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
+              <button type="submit" disabled={authLoading}>
+                {authLoading
+                  ? <><span className="spinner" /> {authMode === 'signup' ? 'Creating account...' : 'Signing in...'}</>
+                  : authMode === 'signup' ? 'Create account' : 'Sign in'}
+              </button>
             </form>
           </section>
         </div>

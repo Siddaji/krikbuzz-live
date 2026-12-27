@@ -6,7 +6,7 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(32).default("development-only-secret-change-me-now"),
   JWT_EXPIRES_IN: z.string().default("7d"),
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_MODEL: z.string().default("gemini-2.0-flash"),
+  GEMINI_MODEL: z.string().default("gemini-flash-lite-latest"),
   PORT: z.coerce.number().int().positive().default(4000),
   CORS_ORIGIN: z.string().default("http://localhost:5173"),
   SIMULATOR_INTERVAL_MS: z.coerce.number().int().min(3000).default(3000),

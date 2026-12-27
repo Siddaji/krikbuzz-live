@@ -5,6 +5,7 @@ import { prisma } from "../config/prisma.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
 import { HttpError } from "../middleware/errors.js";
 import { ensureDemoMatch, simulateDelivery } from "../services/simulator.js";
+import { getMatchScorecard } from "../services/scorecard.js";
 
 export const matchesRouter = Router();
 export let liveWebSocket: import("../services/websocket.js").LiveWebSocket | null = null;
@@ -15,6 +16,14 @@ matchesRouter.get("/", async (_req, res, next) => {
     await ensureDemoMatch();
     const matches = await prisma.match.findMany({ orderBy: { createdAt: "desc" } });
     res.json(matches);
+  } catch (error) { next(error); }
+});
+
+matchesRouter.get("/:id/scorecard", async (req, res, next) => {
+  try {
+    const matchId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    const scorecard = await getMatchScorecard(matchId);
+    res.json(scorecard);
   } catch (error) { next(error); }
 });
 
@@ -44,7 +53,8 @@ matchesRouter.post("/:id/predictions", requireAuth, async (req, res, next) => {
       : body.bucket === "6-10" ? "SIX_TO_TEN" : "ELEVEN_PLUS";
     const prediction = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE`;
-      const match = await tx.match.findUniqueOrThrow({ where: { id: matchId } });
+      const match = await tx.match.findUnique({ where: { id: matchId } });
+      if (!match) throw new HttpError(404, "Match not found");
       const activeOver = Math.floor(match.legalBalls / 6) + 1;
       const firstDelivery = await tx.ball.findFirst({
         where: {
@@ -72,12 +82,12 @@ matchesRouter.post("/:id/predictions", requireAuth, async (req, res, next) => {
       });
       if (existing) throw new HttpError(409, "Prediction already submitted for this over");
       return tx.prediction.create({ data: { ...key, bucket } });
-    }).catch((error: unknown) => {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        (error.code === "P2002" || error.code === "P2028")
-      ) {
+    }, { maxWait: 10000, timeout: 15000 }).catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         throw new HttpError(409, "Prediction already submitted for this over");
+      }
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+        throw new HttpError(404, "Match not found");
       }
       throw error;
     });
@@ -85,11 +95,47 @@ matchesRouter.post("/:id/predictions", requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+matchesRouter.get("/:id/predictions/me", requireAuth, async (req, res, next) => {
+  try {
+    const matchId = typeof req.params.id === "string" ? req.params.id : "";
+    const match = await prisma.match.findUnique({
+      where: { id: matchId },
+      select: { id: true, cycleNumber: true, currentInnings: true, legalBalls: true },
+    });
+    if (!match) throw new HttpError(404, "Match not found");
+    const activeOver = Math.floor(match.legalBalls / 6) + 1;
+    const firstDelivery = await prisma.ball.findFirst({
+      where: {
+        matchId: match.id,
+        cycleNumber: match.cycleNumber,
+        innings: match.currentInnings,
+        overNumber: activeOver,
+      },
+      select: { id: true },
+    });
+    const nextUnlockedOver = activeOver + (firstDelivery ? 1 : 0);
+    const predictions = await prisma.prediction.findMany({
+      where: {
+        userId: req.auth!.id,
+        matchId: match.id,
+        cycleNumber: match.cycleNumber,
+        innings: match.currentInnings,
+      },
+      orderBy: { overNumber: "desc" },
+      take: 5,
+    });
+    res.json({ nextUnlockedOver, predictions });
+  } catch (error) { next(error); }
+});
+
 matchesRouter.get("/:id/leaderboard", async (req, res, next) => {
   try {
+    const matchId = typeof req.params.id === "string" ? req.params.id : "";
+    const match = await prisma.match.findUnique({ where: { id: matchId }, select: { id: true } });
+    if (!match) throw new HttpError(404, "Match not found");
     const predictions = await prisma.prediction.groupBy({
       by: ["userId"],
-      where: { matchId: req.params.id, status: "SCORED" },
+      where: { matchId, status: "SCORED" },
       _sum: { points: true },
       orderBy: { _sum: { points: "desc" } },
     });

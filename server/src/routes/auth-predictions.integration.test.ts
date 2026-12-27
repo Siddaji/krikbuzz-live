@@ -177,6 +177,14 @@ describe("authentication API with PostgreSQL", () => {
     expect(simulated.status).toBe(201);
     expect(await prisma.ball.count({ where: { matchId } })).toBe(1);
     await waitForCommentary(matchId, simulated.body.seq as number);
+
+    expect((await request(app).post("/api/matches/missing-match-id/predictions")
+      .set("Authorization", `Bearer ${fan.token}`).send({ bucket: "0-5" })).status).toBe(404);
+    expect((await request(app).get("/api/matches/missing-match-id/predictions/me")
+      .set("Authorization", `Bearer ${fan.token}`)).status).toBe(404);
+    expect((await request(app).post("/api/matches/missing-match-id/simulate")
+      .set("Authorization", `Bearer ${adminAccount.token}`).send({})).status).toBe(404);
+    expect((await request(app).get("/api/matches/missing-match-id/leaderboard")).status).toBe(404);
   }, 30000);
 });
 
@@ -305,6 +313,18 @@ describe("prediction and leaderboard API with PostgreSQL", () => {
       const saved = await prisma.prediction.count({ where: { matchId } });
       expect(saved).toBe(7);
       expect(await prisma.prediction.count({ where: { userId: sameMatch.id, matchId: otherMatch } })).toBe(1);
+
+      const myPredictions = await request(app)
+        .get(`/api/matches/${matchId}/predictions/me`)
+        .set("Authorization", `Bearer ${sameMatch.token}`);
+      expect(myPredictions.status).toBe(200);
+      expect(myPredictions.body.nextUnlockedOver).toBe(2);
+      expect(myPredictions.body.predictions[0]).toMatchObject({
+        overNumber: 1,
+        status: "SCORED",
+        points: 10,
+      });
+
       await waitForCommentary(matchId, 7);
   }, 45000);
 });

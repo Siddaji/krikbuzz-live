@@ -117,7 +117,7 @@ describe("LiveWebSocket PostgreSQL integration", () => {
         }),
       });
       await tx.match.update({ where: { id: matchId }, data: { lastSeq: through } });
-    });
+    }, { maxWait: 10000, timeout: 20000 });
     return prisma.ball.findMany({ where: { matchId, seq: { gte: from, lte: through } }, orderBy: { seq: "asc" } });
   }
 
