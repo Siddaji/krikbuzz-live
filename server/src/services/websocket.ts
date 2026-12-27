@@ -205,6 +205,21 @@ export class LiveWebSocket {
     }
   }
 
+  broadcastLiveUpdate(matchId: string, update: { kind: "match_info" | "scorecard"; data: unknown }) {
+    const payload = JSON.stringify({
+      type: "live_update",
+      matchId,
+      kind: update.kind,
+      data: update.data,
+      sentAt: Date.now(),
+    });
+    for (const state of this.clients.values()) {
+      if (state.matchId === matchId && state.socket.readyState === WebSocket.OPEN) {
+        state.socket.send(payload);
+      }
+    }
+  }
+
   close() {
     clearInterval(this.heartbeat);
     for (const [socket] of this.clients) socket.close(1001, "Server shutting down");

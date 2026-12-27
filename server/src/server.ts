@@ -4,6 +4,7 @@ import { env } from "./config/env.js";
 import { LiveWebSocket } from "./services/websocket.js";
 import { setLiveWebSocket } from "./routes/matches.js";
 import { setEngagementWebSocket } from "./routes/engagement.js";
+import { setLiveDataWebSocket } from "./routes/live.js";
 import { ensureDemoMatch, simulateDelivery } from "./services/simulator.js";
 import { prisma } from "./config/prisma.js";
 
@@ -11,6 +12,7 @@ const server = createServer(app);
 const liveWebSocket = new LiveWebSocket(server);
 setLiveWebSocket(liveWebSocket);
 setEngagementWebSocket(liveWebSocket);
+setLiveDataWebSocket(liveWebSocket);
 
 server.listen(env.PORT, () => console.log(`KRiKBUZZ LIVE API listening on port ${env.PORT}`));
 

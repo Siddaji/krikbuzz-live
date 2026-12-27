@@ -2,6 +2,7 @@ import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef
 import { useNotifications } from './components/toastContext'
 import { Scorecard } from './components/Scorecard'
 import { applyBallToScorecard, type ScorecardResponse } from './components/scorecardTypes'
+import { RealMatchPanel } from './components/RealMatchPanel'
 
 type Ball = {
   seq: number
@@ -188,6 +189,7 @@ export default function App() {
   const [nextUnlockedOver, setNextUnlockedOver] = useState<number | null>(null)
   const [activeNav, setActiveNav] = useState('Overview')
   const [searchQuery, setSearchQuery] = useState('')
+  const [matchSource, setMatchSource] = useState<'SIMULATOR' | 'REAL'>('SIMULATOR')
   const [scorecard, setScorecard] = useState<ScorecardResponse | null>(null)
   const [scorecardLoading, setScorecardLoading] = useState(true)
   const [scorecardError, setScorecardError] = useState('')
@@ -809,13 +811,37 @@ export default function App() {
               <p className="eyebrow">MATCH CENTRE <span>•</span> TODAY</p>
               <h1>Good evening, {userName ? userName.split(' ')[0] : 'cricket fan'}.</h1>
             </div>
-            <div className="welcome-meta"><span>Match day</span><strong>{match.status === 'LIVE' ? 'Live coverage' : 'Match centre'}</strong></div>
+            <div className="source-switcher" role="tablist" aria-label="Match data source">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={matchSource === 'SIMULATOR'}
+                className={matchSource === 'SIMULATOR' ? 'active' : ''}
+                onClick={() => setMatchSource('SIMULATOR')}
+              >
+                Demo Simulator
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={matchSource === 'REAL'}
+                className={matchSource === 'REAL' ? 'active' : ''}
+                onClick={() => setMatchSource('REAL')}
+              >
+                Real Match
+              </button>
+            </div>
           </section>
 
+          {matchSource === 'REAL' ? (
+            <RealMatchPanel />
+          ) : (
+          <>
           <section id="live-match" className="match-hero">
             <div className="match-hero-head">
               <div>
                 {match.status === 'LIVE' ? <span className="live-badge"><i /> LIVE</span> : <span className="live-badge completed"><i /> {match.status}</span>}
+                <span className="source-badge simulator">SIMULATOR</span>
                 <p>{match?.title}</p>
               </div>
               <div className="innings-label">{formatInnings(match.currentInnings)}</div>
@@ -1048,6 +1074,8 @@ export default function App() {
               </form>
             </div>
           </article>
+          </>
+          )}
         </main>
       </div>
 

@@ -6,6 +6,7 @@ import { env } from "./config/env.js";
 import { authRouter } from "./routes/auth.js";
 import { matchesRouter } from "./routes/matches.js";
 import { engagementRouter } from "./routes/engagement.js";
+import { liveRouter } from "./routes/live.js";
 import { ensureDemoMatch } from "./services/simulator.js";
 import { errorHandler } from "./middleware/errors.js";
 
@@ -18,6 +19,7 @@ app.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: "draft-8", le
 
 app.get("/api/health", (_req, res) => res.json({ status: "ok", timestamp: new Date().toISOString() }));
 app.use("/api/auth", authRouter);
+app.use("/api/live", liveRouter);
 app.use("/api/matches", matchesRouter);
 app.use("/api/matches", engagementRouter);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Route not found" }));
